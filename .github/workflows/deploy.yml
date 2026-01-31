@@ -1,0 +1,246 @@
+name: Deploy Vaultwarden
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to deploy'
+        required: true
+        default: 'main'
+        type: string
+
+env:
+  DEPLOY_PATH: /home/riggy/web/vaultwarden
+  VPS_HOST: ${{ vars.VPS_HOST }}
+  VPS_USER: ${{ vars.VPS_USER }}
+
+jobs:
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    environment: stonehenge
+
+    steps:
+      # ==============================================================================
+      # Extract Release Info
+      # ==============================================================================
+      - name: Determine version and branch
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" == "push" ]; then
+            VERSION="${{ github.sha }}"
+            BRANCH="main"
+            echo "🚀 Deploying push to main: ${VERSION}"
+          else
+            VERSION="branch-${{ inputs.branch }}"
+            BRANCH="${{ inputs.branch }}"
+            echo "🚀 Deploying branch: ${BRANCH} (version: ${VERSION})"
+          fi
+
+          echo "version=${VERSION}" >> $GITHUB_OUTPUT
+          echo "branch=${BRANCH}" >> $GITHUB_OUTPUT
+          echo "📝 Git SHA: ${{ github.sha }}"
+
+      # ==============================================================================
+      # Prepare SSH Connection
+      # ==============================================================================
+      - name: Setup SSH key
+        run: |
+          set -euo pipefail
+
+          echo "🔐 Setting up SSH key..."
+          mkdir -p ~/.ssh
+
+          if [ -z "${{ secrets.VPS_KEY }}" ]; then
+            echo "❌ ERROR: VPS_KEY secret is not set or is empty"
+            exit 1
+          fi
+
+          echo "${{ secrets.VPS_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          echo "✅ SSH key configured"
+
+          echo "🔍 Adding VPS host to known_hosts..."
+          if ! ssh-keyscan ${{ env.VPS_HOST }} >> ~/.ssh/known_hosts 2>&1; then
+            echo "❌ ERROR: Failed to scan SSH host: ${{ env.VPS_HOST }}"
+            exit 1
+          fi
+          echo "✅ Host key added for ${{ env.VPS_HOST }}"
+
+      # ==============================================================================
+      # Deploy to VPS
+      # ==============================================================================
+      - name: Initialize repository on VPS
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ env.VPS_USER }}@${{ env.VPS_HOST }} bash -s << 'EOF'
+            set -euo pipefail
+
+            echo "📍 Current directory: $(pwd)"
+            echo "📍 Target directory: ${{ env.DEPLOY_PATH }}"
+
+            if [ ! -d "${{ env.DEPLOY_PATH }}" ]; then
+              echo "📁 Creating deployment directory..."
+              mkdir -p "${{ env.DEPLOY_PATH }}"
+              cd "${{ env.DEPLOY_PATH }}"
+
+              echo "📦 Cloning repository..."
+              git clone git@github.com:${{ github.repository }}.git .
+              git remote set-url origin git@github.com:${{ github.repository }}.git
+              echo "🔗 Remote origin set to SSH URL"
+            else
+              echo "✓ Deployment directory exists"
+            fi
+          EOF
+
+      - name: Pull code and checkout version
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ env.VPS_USER }}@${{ env.VPS_HOST }} bash -s << 'EOF'
+            set -euo pipefail
+
+            cd "${{ env.DEPLOY_PATH }}" || exit 1
+            echo "📍 Working directory: $(pwd)"
+
+            echo "📥 Fetching latest code..."
+            git fetch --all --tags
+
+            if [ -n "${{ steps.version.outputs.branch }}" ]; then
+              echo "🔀 Checking out branch: ${{ steps.version.outputs.branch }}"
+              git checkout "${{ steps.version.outputs.branch }}"
+              git reset --hard origin/${{ steps.version.outputs.branch }}
+            else
+              echo "🏷️  Checking out tag: ${{ steps.version.outputs.version }}"
+              git checkout "${{ steps.version.outputs.version }}"
+            fi
+
+            echo "✅ Code updated to ${{ steps.version.outputs.version }}"
+            git log -1 --oneline
+          EOF
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create environment file on VPS
+        env:
+          VAULTWARDEN_DOMAIN: ${{ vars.VAULTWARDEN_DOMAIN }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          echo "📝 Creating .env from template..."
+
+          export VAULTWARDEN_DOMAIN="${VAULTWARDEN_DOMAIN}"
+          export DB_PASSWORD="${DB_PASSWORD}"
+          export ADMIN_TOKEN="${ADMIN_TOKEN}"
+
+          envsubst < .env.example > /tmp/.env
+
+          echo "✅ Environment file created ($(wc -l < /tmp/.env) lines)"
+
+          if grep -q '${DB_PASSWORD}' /tmp/.env; then
+            echo "❌ ERROR: envsubst failed - variables not substituted"
+            exit 1
+          fi
+          echo "✅ Variables successfully substituted"
+
+          scp -i ~/.ssh/deploy_key /tmp/.env ${{ env.VPS_USER }}@${{ env.VPS_HOST }}:${{ env.DEPLOY_PATH }}/.env
+
+          ssh -i ~/.ssh/deploy_key ${{ env.VPS_USER }}@${{ env.VPS_HOST }} bash -s << 'EOF'
+            if [ -f "${{ env.DEPLOY_PATH }}/.env" ]; then
+              echo "✅ Environment file deployed successfully"
+              echo "File size: $(wc -l < ${{ env.DEPLOY_PATH }}/.env) lines"
+            else
+              echo "❌ ERROR: Environment file not found at ${{ env.DEPLOY_PATH }}/.env"
+              exit 1
+            fi
+          EOF
+
+          rm -f /tmp/.env
+
+      - name: Deploy Vaultwarden
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ env.VPS_USER }}@${{ env.VPS_HOST }} bash -s << 'EOF'
+            set -euo pipefail
+
+            cd "${{ env.DEPLOY_PATH }}" || exit 1
+            echo "📍 Working directory: $(pwd)"
+
+            echo "🔍 Verifying required files..."
+            for file in docker-compose.yml .env; do
+              if [ ! -f "$file" ]; then
+                echo "❌ ERROR: Required file missing: $file"
+                ls -la
+                exit 1
+              fi
+              echo "  ✓ $file"
+            done
+
+            echo "🐳 Starting Vaultwarden services..."
+            docker-compose up -d
+
+            echo "✅ Vaultwarden deployment completed"
+          EOF
+
+      # ==============================================================================
+      # Post-Deployment Verification
+      # ==============================================================================
+      - name: Verify deployment
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ env.VPS_USER }}@${{ env.VPS_HOST }} bash -s << 'EOF'
+            set -euo pipefail
+
+            cd "${{ env.DEPLOY_PATH }}"
+
+            echo "🔍 Verifying deployment..."
+
+            echo "📊 Container status:"
+            docker-compose ps
+
+            if ! docker ps --filter "name=^vaultwarden$" --format "{{.Names}}" | grep -q "^vaultwarden$"; then
+              echo "❌ ERROR: Vaultwarden container not running"
+              docker-compose logs --tail=100 vaultwarden
+              exit 1
+            fi
+            echo "✅ Vaultwarden container is running"
+
+            if ! docker ps | grep -q "vaultwarden-db"; then
+              echo "❌ ERROR: Database container not running"
+              docker-compose logs --tail=100 vaultwarden-db
+              exit 1
+            fi
+            echo "✅ Database container is running"
+
+            echo ""
+            echo "📋 Recent Vaultwarden logs:"
+            docker-compose logs --tail=20 vaultwarden
+            echo ""
+            echo "📋 Recent Database logs:"
+            docker-compose logs --tail=20 vaultwarden-db
+          EOF
+
+          echo ""
+          echo "✅ Deployment completed successfully!"
+          echo "🌐 Vaultwarden URL: https://${{ vars.VAULTWARDEN_DOMAIN }}"
+          echo "📋 Version: ${{ steps.version.outputs.version }}"
+          echo "🔖 Git SHA: ${{ github.sha }}"
+
+      - name: Cleanup SSH key
+        if: always()
+        run: |
+          rm -f ~/.ssh/deploy_key
+
+      # ==============================================================================
+      # Notification (Optional)
+      # ==============================================================================
+      - name: Deployment notification
+        if: always()
+        run: |
+          if [ "${{ job.status }}" == "success" ]; then
+            echo "✅ Deployment successful"
+          else
+            echo "❌ Deployment failed"
+            echo "Check the logs above for error details"
+          fi

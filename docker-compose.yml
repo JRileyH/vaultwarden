@@ -1,0 +1,56 @@
+services:
+  vaultwarden:
+    image: vaultwarden/server:latest
+    container_name: vaultwarden
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - DATABASE_URL=postgres://vaultwarden:${DB_PASSWORD}@vaultwarden-db:5432/vaultwarden
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
+      - SIGNUPS_ALLOWED=false
+    depends_on:
+      vaultwarden-db:
+        condition: service_healthy
+    networks:
+      - web
+      - vaultwarden-network
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.vaultwarden.rule=Host(`${VAULTWARDEN_DOMAIN}`)"
+      - "traefik.http.routers.vaultwarden.entrypoints=websecure"
+      - "traefik.http.routers.vaultwarden.tls.certresolver=letsencrypt"
+      - "traefik.http.services.vaultwarden.loadbalancer.server.port=80"
+      - "traefik.docker.network=web"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  vaultwarden-db:
+    image: postgres:15-alpine
+    container_name: vaultwarden-db
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - POSTGRES_DB=vaultwarden
+      - POSTGRES_USER=vaultwarden
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+    volumes:
+      - vaultwarden-db-data:/var/lib/postgresql/data
+    networks:
+      - vaultwarden-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vaultwarden"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+networks:
+  web:
+    external: true
+  vaultwarden-network:
+    internal: true
+
+volumes:
+  vaultwarden-db-data:
