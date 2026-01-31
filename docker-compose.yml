@@ -26,6 +26,8 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
+    volumes:
+      - vaultwarden-data:/data
 
   vaultwarden-db:
     image: postgres:15-alpine
@@ -54,3 +56,4 @@ networks:
 
 volumes:
   vaultwarden-db-data:
+  vaultwarden-data:
